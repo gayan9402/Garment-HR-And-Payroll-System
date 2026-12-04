@@ -1,0 +1,1575 @@
+diff -ruN a/.bolt/memory.md b/.bolt/memory.md
+--- a/.bolt/memory.md	2026-12-04 09:23:36.145661816 +0000
++++ b/.bolt/memory.md	2026-12-04 09:23:36.156256051 +0000
+@@ -34,7 +34,7 @@
+ - Attendance absent-marking is idempotent (re-runs mark zero duplicates); manual corrections recompute late (vs grace period), worked hours, early departure, OT from the employee's shift; changes audit-logged with prior values; locked records immutable — bug in correction function (record referenced before assignment) found and fixed during testing; deployed version verified
+ - RLS on every table, role-based (employee=own, manager=branch, HR/admin=org); reports restricted to HR Admin + Super Admin
+ - System settings in DB: attendance radius, QR token expiry, EPF/ETF rates, OT multiplier, grace periods
+-- Demo accounts: admin@stitchline.lk, hr@stitchline.lk, supervisor@stitchline.lk (password: StitchLine@2026)
++- Demo accounts: admin@stitchline.lk, hr@stitchline.lk, supervisor@stitchline.lk (password: set via DEMO_PASSWORD secret)
+ - `supabase/functions` excluded from Next.js tsconfig; Supabase realtime warning known/harmless
+ - No UI/icon packages beyond shadcn/ui and lucide-react unless requested (per `.bolt/prompt`)
+ 
+diff -ruN a/.env.example b/.env.example
+--- a/.env.example	1970-01-01 00:00:00.000000000 +0000
++++ b/.env.example	2026-12-04 09:23:36.166392495 +0000
+@@ -0,0 +1,6 @@
++NEXT_PUBLIC_SUPABASE_URL=https://YOUR-PROJECT.supabase.co
++NEXT_PUBLIC_SUPABASE_ANON_KEY=YOUR_ANON_KEY
++# Edge-function secrets (set with `supabase secrets set`, never commit):
++# SEED_ENABLED=false
++# SEED_SECRET=<long random string>
++# DEMO_PASSWORD=<12+ char password>
+diff -ruN a/app/(admin)/attendance/page.tsx b/app/(admin)/attendance/page.tsx
+--- a/app/(admin)/attendance/page.tsx	2026-12-04 09:23:36.146079988 +0000
++++ b/app/(admin)/attendance/page.tsx	2026-12-04 09:23:36.156638764 +0000
+@@ -1,6 +1,7 @@
+ 'use client';
+ 
+ import { useEffect, useState, useCallback } from 'react';
++import { todayInColombo } from '@/lib/utils';
+ import { useAuth, canViewAllEmployees } from '@/lib/auth-context';
+ import { supabase } from '@/lib/supabase/client';
+ import { AttendanceRecordWithEmployee, Department } from '@/lib/types';
+@@ -43,7 +44,7 @@
+   const [departments, setDepartments] = useState<Department[]>([]);
+   const [loading, setLoading] = useState(true);
+   const [error, setError] = useState<string | null>(null);
+-  const [dateFilter, setDateFilter] = useState(new Date().toISOString().split('T')[0]);
++  const [dateFilter, setDateFilter] = useState(todayInColombo());
+   const [deptFilter, setDeptFilter] = useState('all');
+   const [statusFilter, setStatusFilter] = useState('all');
+   const [search, setSearch] = useState('');
+@@ -253,7 +254,7 @@
+       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+         <div>
+           <h2 className="text-xl font-bold text-slate-900">Attendance Records</h2>
+-          <p className="text-sm text-slate-500">{dateFilter === new Date().toISOString().split('T')[0] ? 'Today' : dateFilter} — updates in real time</p>
++          <p className="text-sm text-slate-500">{dateFilter === todayInColombo() ? 'Today' : dateFilter} — updates in real time</p>
+         </div>
+         <div className="flex gap-2">
+           <Button variant="outline" size="sm" onClick={loadRecords} disabled={refreshing}>
+diff -ruN a/app/(admin)/layout.tsx b/app/(admin)/layout.tsx
+--- a/app/(admin)/layout.tsx	2026-12-04 09:23:36.146560633 +0000
++++ b/app/(admin)/layout.tsx	2026-12-04 09:23:36.157038754 +0000
+@@ -1,6 +1,8 @@
+ 'use client';
+ 
+-import { usePathname } from 'next/navigation';
++import { useEffect } from 'react';
++import { usePathname, useRouter } from 'next/navigation';
++import { useAuth } from '@/lib/auth-context';
+ import { AuthGuard } from '@/components/auth-guard';
+ import { Sidebar } from '@/components/admin/sidebar';
+ 
+@@ -19,6 +21,14 @@
+ 
+ export default function AdminLayout({ children }: { children: React.ReactNode }) {
+   const pathname = usePathname();
++  const router = useRouter();
++  const { profile } = useAuth();
++
++  // UX-level guard only: real enforcement is RLS / SECURITY DEFINER checks in the database.
++  useEffect(() => {
++    if (profile && profile.role === 'employee') router.replace('/portal');
++  }, [profile, router]);
++
+   const meta = pageMeta[pathname] ?? { title: 'StitchLine HRMS' };
+ 
+   return (
+@@ -32,7 +42,7 @@
+               {meta.subtitle && <p className="text-xs text-slate-500">{meta.subtitle}</p>}
+             </div>
+           </header>
+-          <main className="p-6">{children}</main>
++          <main className="p-6">{profile?.role === 'employee' ? null : children}</main>
+         </div>
+       </div>
+     </AuthGuard>
+diff -ruN a/app/(admin)/leave/page.tsx b/app/(admin)/leave/page.tsx
+--- a/app/(admin)/leave/page.tsx	2026-12-04 09:23:36.146649353 +0000
++++ b/app/(admin)/leave/page.tsx	2026-12-04 09:23:36.157088299 +0000
+@@ -1,6 +1,7 @@
+ 'use client';
+ 
+ import { useEffect, useState, useCallback } from 'react';
++import { todayInColombo } from '@/lib/utils';
+ import { useAuth, canViewAllEmployees, isAdmin } from '@/lib/auth-context';
+ import { supabase } from '@/lib/supabase/client';
+ import { LeaveRequestWithRelations, LeaveType } from '@/lib/types';
+@@ -124,7 +125,7 @@
+   const pendingCount = requests.filter((r) => r.status === 'pending').length;
+   const approvedCount = requests.filter((r) => r.status === 'approved').length;
+   const onLeaveToday = requests.filter(
+-    (r) => r.status === 'approved' && r.start_date <= new Date().toISOString().split('T')[0] && r.end_date >= new Date().toISOString().split('T')[0]
++    (r) => r.status === 'approved' && r.start_date <= todayInColombo() && r.end_date >= todayInColombo()
+   ).length;
+ 
+   // Quota check: used days per (employee, leave type) from approved + pending
+diff -ruN a/app/(admin)/overtime/page.tsx b/app/(admin)/overtime/page.tsx
+--- a/app/(admin)/overtime/page.tsx	2026-12-04 09:23:36.146774852 +0000
++++ b/app/(admin)/overtime/page.tsx	2026-12-04 09:23:36.157177941 +0000
+@@ -1,6 +1,7 @@
+ 'use client';
+ 
+ import { useEffect, useState, useCallback, useMemo } from 'react';
++import { todayInColombo } from '@/lib/utils';
+ import { useAuth, isAdmin } from '@/lib/auth-context';
+ import { supabase } from '@/lib/supabase/client';
+ import { Card, CardContent } from '@/components/ui/card';
+@@ -61,7 +62,7 @@
+   const [dialogOpen, setDialogOpen] = useState(false);
+   const [submitting, setSubmitting] = useState(false);
+   const [employeeId, setEmployeeId] = useState('');
+-  const [workDate, setWorkDate] = useState(now.toISOString().split('T')[0]);
++  const [workDate, setWorkDate] = useState(todayInColombo());
+   const [hours, setHours] = useState('');
+   const [reason, setReason] = useState('');
+   const [ratePreview, setRatePreview] = useState<{ hourly_rate: number; amount: number } | null>(null);
+@@ -143,7 +144,7 @@
+ 
+   function openLogDialog() {
+     setEmployeeId('');
+-    setWorkDate(now.toISOString().split('T')[0]);
++    setWorkDate(todayInColombo());
+     setHours('');
+     setReason('');
+     setRatePreview(null);
+@@ -392,7 +393,7 @@
+             <div className="grid grid-cols-2 gap-4">
+               <div className="space-y-1.5">
+                 <Label htmlFor="ot-date">Work Date *</Label>
+-                <Input id="ot-date" type="date" value={workDate} max={now.toISOString().split('T')[0]} onChange={(e) => setWorkDate(e.target.value)} required />
++                <Input id="ot-date" type="date" value={workDate} max={todayInColombo()} onChange={(e) => setWorkDate(e.target.value)} required />
+               </div>
+               <div className="space-y-1.5">
+                 <Label htmlFor="ot-hours">Hours (0–12) *</Label>
+diff -ruN a/app/(employee)/portal/check-in/page.tsx b/app/(employee)/portal/check-in/page.tsx
+--- a/app/(employee)/portal/check-in/page.tsx	2026-12-04 09:23:36.148025870 +0000
++++ b/app/(employee)/portal/check-in/page.tsx	2026-12-04 09:23:36.157923140 +0000
+@@ -1,6 +1,7 @@
+ 'use client';
+ 
+ import { useEffect, useState, useCallback } from 'react';
++import { todayInColombo } from '@/lib/utils';
+ import { useAuth } from '@/lib/auth-context';
+ import { supabase } from '@/lib/supabase/client';
+ import { AttendanceRecord, FactoryLocation } from '@/lib/types';
+@@ -53,7 +54,7 @@
+ 
+   const loadTodayRecord = useCallback(async () => {
+     if (!profile?.employee_id) return null;
+-    const today = new Date().toISOString().split('T')[0];
++    const today = todayInColombo();
+     const { data } = await supabase
+       .from('attendance_records')
+       .select('*')
+@@ -108,7 +109,7 @@
+         };
+         setGeo({ status, latitude: null, longitude: null, accuracy: null, error: messages[status] });
+       },
+-      { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 }
++      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+     );
+   }, []);
+ 
+diff -ruN a/app/(employee)/portal/page.tsx b/app/(employee)/portal/page.tsx
+--- a/app/(employee)/portal/page.tsx	2026-12-04 09:23:36.148297521 +0000
++++ b/app/(employee)/portal/page.tsx	2026-12-04 09:23:36.158204791 +0000
+@@ -1,6 +1,7 @@
+ 'use client';
+ 
+ import { useEffect, useState } from 'react';
++import { todayInColombo } from '@/lib/utils';
+ import { useAuth } from '@/lib/auth-context';
+ import { supabase } from '@/lib/supabase/client';
+ import { AttendanceRecord, EmployeeWithRelations } from '@/lib/types';
+@@ -60,7 +61,7 @@
+         if (!active) return;
+         setEmployee(emp as EmployeeWithRelations);
+ 
+-        const today = new Date().toISOString().split('T')[0];
++        const today = todayInColombo();
+         const { data: rec } = await supabase
+           .from('attendance_records')
+           .select('*')
+diff -ruN a/app/login/page.tsx b/app/login/page.tsx
+--- a/app/login/page.tsx	2026-12-04 09:23:36.148683298 +0000
++++ b/app/login/page.tsx	2026-12-04 09:23:36.158796436 +0000
+@@ -91,12 +91,6 @@
+                 {loading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                 {loading ? 'Signing in…' : 'Sign in'}
+               </Button>
+-              <div className="w-full rounded-lg border border-dashed border-slate-200 bg-slate-50/80 p-3 text-xs text-slate-500">
+-                <p className="font-semibold text-slate-600">Demo credentials</p>
+-                <p className="mt-1">Super Admin: <span className="font-mono">admin@stitchline.lk</span> / <span className="font-mono">StitchLine@2026</span></p>
+-                <p>HR Admin: <span className="font-mono">hr@stitchline.lk</span> / <span className="font-mono">StitchLine@2026</span></p>
+-                <p>Manager: <span className="font-mono">supervisor@stitchline.lk</span> / <span className="font-mono">StitchLine@2026</span></p>
+-              </div>
+             </CardFooter>
+           </form>
+         </Card>
+diff -ruN a/lib/utils.ts b/lib/utils.ts
+--- a/lib/utils.ts	2026-12-04 09:23:36.152871414 +0000
++++ b/lib/utils.ts	2026-12-04 09:23:36.164809108 +0000
+@@ -4,3 +4,8 @@
+ export function cn(...inputs: ClassValue[]) {
+   return twMerge(clsx(inputs));
+ }
++
++// Calendar date in Sri Lanka time (YYYY-MM-DD). Never use toISOString() for business dates (that is UTC).
++export function todayInColombo(): string {
++  return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Colombo' });
++}
+diff -ruN a/supabase/functions/attendance-gps/index.ts b/supabase/functions/attendance-gps/index.ts
+--- a/supabase/functions/attendance-gps/index.ts	2026-12-04 09:23:36.153981823 +0000
++++ b/supabase/functions/attendance-gps/index.ts	2026-12-04 09:23:36.165476790 +0000
+@@ -11,6 +11,7 @@
+   longitude: number;
+   accuracy?: number;
+   action?: "auto" | "check_in" | "check_out";
++  device_id?: string;
+ }
+ 
+ Deno.serve(async (req: Request) => {
+@@ -73,6 +74,7 @@
+       p_longitude: body.longitude,
+       p_accuracy: body.accuracy ?? null,
+       p_action: action,
++      p_device_id: body.device_id ?? null,
+     });
+ 
+     if (error) {
+diff -ruN a/supabase/functions/seed-demo-accounts/index.ts b/supabase/functions/seed-demo-accounts/index.ts
+--- a/supabase/functions/seed-demo-accounts/index.ts	2026-12-04 09:23:36.154118085 +0000
++++ b/supabase/functions/seed-demo-accounts/index.ts	2026-12-04 09:23:36.165602619 +0000
+@@ -3,12 +3,19 @@
+ const corsHeaders = {
+   "Access-Control-Allow-Origin": "*",
+   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
++  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey, X-Seed-Secret",
+ };
+ 
+ const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
+ const SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+ 
++// SECURITY: this function uses the service-role key. It is DISABLED unless
++// SEED_ENABLED=true, requires a secret header, and takes the demo password from
++// the environment (never hard-code credentials). Delete the function after seeding.
++const SEED_ENABLED = Deno.env.get("SEED_ENABLED") === "true";
++const SEED_SECRET = Deno.env.get("SEED_SECRET") ?? "";
++const DEMO_PASSWORD = Deno.env.get("DEMO_PASSWORD") ?? "";
++
+ const ORG_ID = "11111111-1111-1111-1111-111111111111";
+ const BRANCH_ID = "22222222-2222-2222-2222-222222222222";
+ 
+@@ -21,9 +28,9 @@
+ }
+ 
+ const demoAccounts: DemoAccount[] = [
+-  { email: "admin@stitchline.lk", password: "StitchLine@2026", full_name: "System Administrator", role: "super_admin" },
+-  { email: "hr@stitchline.lk", password: "StitchLine@2026", full_name: "HR Manager", role: "hr_admin" },
+-  { email: "supervisor@stitchline.lk", password: "StitchLine@2026", full_name: "Nuwan Perera", role: "manager", employee_code: "EMP-0001" },
++  { email: "admin@stitchline.lk", password: DEMO_PASSWORD, full_name: "System Administrator", role: "super_admin" },
++  { email: "hr@stitchline.lk", password: DEMO_PASSWORD, full_name: "HR Manager", role: "hr_admin" },
++  { email: "supervisor@stitchline.lk", password: DEMO_PASSWORD, full_name: "Nuwan Perera", role: "manager", employee_code: "EMP-0001" },
+ ];
+ 
+ Deno.serve(async (req: Request) => {
+@@ -31,6 +38,17 @@
+     return new Response(null, { status: 200, headers: corsHeaders });
+   }
+ 
++  if (!SEED_ENABLED || !SEED_SECRET || DEMO_PASSWORD.length < 12) {
++    return new Response(JSON.stringify({ error: "Seeding is disabled" }), {
++      status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" },
++    });
++  }
++  if (req.headers.get("x-seed-secret") !== SEED_SECRET) {
++    return new Response(JSON.stringify({ error: "Forbidden" }), {
++      status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" },
++    });
++  }
++
+   try {
+     const admin = createClient(SUPABASE_URL, SERVICE_ROLE_KEY, {
+       auth: { autoRefreshToken: false, persistSession: false },
+diff -ruN a/supabase/migrations/20261204020000_009_security_hardening.sql b/supabase/migrations/20261204020000_009_security_hardening.sql
+--- a/supabase/migrations/20261204020000_009_security_hardening.sql	1970-01-01 00:00:00.000000000 +0000
++++ b/supabase/migrations/20261204020000_009_security_hardening.sql	2026-12-04 09:23:36.166144995 +0000
+@@ -0,0 +1,467 @@
++/*
++# 009 — Security Hardening (hotfix for audit findings)
++
++NOTE: written from a static code audit. It has NOT been executed against a
++live Postgres instance. Run it on a staging/branch database first and then run
++the verification queries at the bottom of this file.
++
++## Fixes
++ C1  profiles: users could update their own `role`/`organization_id` (privilege
++     escalation to super_admin). Now only `full_name` is self-editable; role
++     changes go through admin_set_user_role() (super_admin only, audited).
++ C2  attendance_records: employees could INSERT rows directly (fake times,
++     fake status, bypass geofence/QR). Direct writes revoked; all writes go
++     through the SECURITY DEFINER functions.
++ C3  qr_tokens: any employee could SELECT live tokens and UPDATE them
++     (un-use / extend expiry). Table is no longer reachable by clients.
++ C4  generate_qr_token(): any authenticated user could mint a token. Now
++     super_admin/hr_admin only; older unused tokens are deactivated.
++ C5  employee_devices: employees could self-verify devices. Employees may only
++     register as 'pending'; only HR/Super Admin can verify/revoke.
++ C6  attendance_corrections / leave_requests: employees could insert rows
++     with status='approved'; managers could approve ANY request in the org
++     (including their own). Fixed with stricter policies + triggers.
++ C7  leave_requests.days was client-supplied. Now computed server-side;
++     overlaps rejected; dates/days/type are immutable after submission.
++ H1  calculate_overtime_pay(): any employee could read a colleague's
++     salary-derived hourly rate. Now HR/Super Admin only.
++ H2  profiles SELECT exposed every user's email/role to all employees.
++ H3  audit_logs: made append-only; employee changes (incl. salary) are now
++     audited by a DB trigger instead of relying on the client.
++ H4  sync_leave_deductions(): no longer executable by end users.
++*/
++
++-- ============================================================
++-- C1 + H2: PROFILES
++-- ============================================================
++drop policy if exists "profile_insert_self" on profiles;
++drop policy if exists "profile_update_self" on profiles;
++drop policy if exists "profile_select" on profiles;
++
++revoke insert, update on profiles from authenticated;
++grant update (full_name) on profiles to authenticated;
++
++create policy "profile_update_self_name" on profiles for update to authenticated
++using (id = auth.uid())
++with check (id = auth.uid());
++
++create policy "profile_select" on profiles for select to authenticated
++using (
++  id = auth.uid()
++  or (
++    organization_id = auth_user_org()
++    and (
++      auth_user_role() in ('super_admin','hr_admin')
++      or (auth_user_role() = 'manager' and branch_id = auth_user_branch())
++    )
++  )
++);
++
++create or replace function admin_set_user_role(
++  p_user_id uuid,
++  p_role text,
++  p_is_active boolean default null
++)
++returns jsonb
++language plpgsql
++security definer
++set search_path = public
++as $$
++declare
++  v_prev jsonb;
++begin
++  if auth_user_role() is distinct from 'super_admin' then
++    return jsonb_build_object('success', false, 'error', 'Only Super Admin can change roles');
++  end if;
++  if p_role not in ('super_admin','hr_admin','manager','employee') then
++    return jsonb_build_object('success', false, 'error', 'Invalid role');
++  end if;
++  if p_user_id = auth.uid() then
++    return jsonb_build_object('success', false, 'error', 'You cannot change your own role');
++  end if;
++
++  select jsonb_build_object('role', role, 'is_active', is_active) into v_prev
++  from profiles where id = p_user_id and organization_id = auth_user_org();
++  if v_prev is null then
++    return jsonb_build_object('success', false, 'error', 'User not found in your organization');
++  end if;
++
++  update profiles
++     set role = p_role,
++         is_active = coalesce(p_is_active, is_active),
++         updated_at = now()
++   where id = p_user_id and organization_id = auth_user_org();
++
++  perform write_audit_log(
++    'change_user_role', 'profile', p_user_id, v_prev,
++    jsonb_build_object('role', p_role, 'is_active', coalesce(p_is_active, (v_prev->>'is_active')::boolean))
++  );
++  return jsonb_build_object('success', true);
++end;
++$$;
++revoke execute on function admin_set_user_role(uuid, text, boolean) from public, anon;
++grant execute on function admin_set_user_role(uuid, text, boolean) to authenticated;
++
++-- ============================================================
++-- C2: ATTENDANCE RECORDS — no direct client writes
++-- (verify_attendance_gps / _qr / manual_attendance_entry /
++--  run_absent_detection are SECURITY DEFINER and keep working)
++-- ============================================================
++drop policy if exists "att_insert_self" on attendance_records;
++drop policy if exists "att_update_admin" on attendance_records;
++revoke insert, update, delete on attendance_records from authenticated;
++
++-- ============================================================
++-- C3: QR TOKENS — not readable/writable by clients at all
++-- ============================================================
++drop policy if exists "qr_select" on qr_tokens;
++drop policy if exists "qr_insert" on qr_tokens;
++drop policy if exists "qr_update" on qr_tokens;
++revoke all on qr_tokens from authenticated, anon;
++
++-- ============================================================
++-- C4: generate_qr_token — admin only, one live token at a time
++-- ============================================================
++create or replace function generate_qr_token(p_purpose text default 'attendance')
++returns jsonb
++language plpgsql
++security definer
++set search_path = public, extensions
++as $$
++declare
++  v_org_id uuid;
++  v_branch_id uuid;
++  v_token text;
++  v_expiry_seconds int;
++  v_expires_at timestamptz;
++  v_id uuid;
++begin
++  if auth_user_role() not in ('super_admin','hr_admin') then
++    return jsonb_build_object('success', false, 'error', 'Only HR administrators can generate attendance QR codes');
++  end if;
++  if p_purpose not in ('attendance','checkout') then
++    return jsonb_build_object('success', false, 'error', 'Invalid purpose');
++  end if;
++
++  select organization_id, branch_id into v_org_id, v_branch_id
++  from profiles where id = auth.uid() limit 1;
++  if v_org_id is null then
++    return jsonb_build_object('success', false, 'error', 'No organization linked');
++  end if;
++
++  select (value::text)::int into v_expiry_seconds
++  from system_settings
++  where organization_id = v_org_id and key = 'qr_token_expiry_seconds'
++  limit 1;
++  if v_expiry_seconds is null or v_expiry_seconds < 10 or v_expiry_seconds > 600 then
++    v_expiry_seconds := 60;
++  end if;
++
++  -- only one live token per organization
++  update qr_tokens set is_active = false
++   where organization_id = v_org_id and is_active and used_at is null;
++
++  v_token := encode(gen_random_bytes(32), 'hex');
++  v_expires_at := now() + make_interval(secs => v_expiry_seconds);
++
++  insert into qr_tokens (organization_id, branch_id, token, purpose, expires_at)
++  values (v_org_id, v_branch_id, v_token, p_purpose, v_expires_at)
++  returning id into v_id;
++
++  return jsonb_build_object(
++    'success', true, 'token_id', v_id, 'token', v_token,
++    'expires_at', v_expires_at, 'expiry_seconds', v_expiry_seconds
++  );
++end;
++$$;
++revoke execute on function generate_qr_token(text) from public, anon;
++grant execute on function generate_qr_token(text) to authenticated;
++
++-- ============================================================
++-- C5: EMPLOYEE DEVICES — employees register (pending); HR verifies
++-- ============================================================
++drop policy if exists "device_insert_self" on employee_devices;
++drop policy if exists "device_update_self" on employee_devices;
++
++create policy "device_insert_self" on employee_devices for insert to authenticated
++with check (
++  organization_id = auth_user_org()
++  and employee_id = auth_user_employee_id()
++  and verification_status = 'pending'
++  and revoked_at is null
++);
++
++create policy "device_update_admin" on employee_devices for update to authenticated
++using (organization_id = auth_user_org() and auth_user_role() in ('super_admin','hr_admin'))
++with check (organization_id = auth_user_org() and auth_user_role() in ('super_admin','hr_admin'));
++
++-- ============================================================
++-- C6: ATTENDANCE CORRECTIONS — no self-approval, branch-scoped managers
++-- ============================================================
++drop policy if exists "corr_insert_self" on attendance_corrections;
++drop policy if exists "corr_update_mgmt" on attendance_corrections;
++
++create policy "corr_insert_self" on attendance_corrections for insert to authenticated
++with check (
++  organization_id = auth_user_org()
++  and employee_id = auth_user_employee_id()
++  and status = 'pending'
++  and reviewed_by is null
++  and reviewed_at is null
++);
++
++create policy "corr_update_mgmt" on attendance_corrections for update to authenticated
++using (
++  organization_id = auth_user_org()
++  and employee_id is distinct from auth_user_employee_id()
++  and (
++    auth_user_role() in ('super_admin','hr_admin')
++    or (auth_user_role() = 'manager' and exists (
++      select 1 from employees e
++      where e.id = attendance_corrections.employee_id
++        and e.branch_id = auth_user_branch()
++    ))
++  )
++)
++with check (
++  organization_id = auth_user_org()
++  and employee_id is distinct from auth_user_employee_id()
++);
++
++-- ============================================================
++-- C6 + C7: LEAVE REQUESTS
++-- ============================================================
++drop policy if exists "leave_req_insert_self" on leave_requests;
++drop policy if exists "leave_req_update_mgmt" on leave_requests;
++
++create policy "leave_req_insert_self" on leave_requests for insert to authenticated
++with check (
++  organization_id = auth_user_org()
++  and employee_id = auth_user_employee_id()
++  and status = 'pending'
++  and reviewed_by is null
++  and reviewed_at is null
++);
++
++create policy "leave_req_update_mgmt" on leave_requests for update to authenticated
++using (
++  organization_id = auth_user_org()
++  and employee_id is distinct from auth_user_employee_id()
++  and (
++    auth_user_role() in ('super_admin','hr_admin')
++    or (auth_user_role() = 'manager' and exists (
++      select 1 from employees e
++      where e.id = leave_requests.employee_id
++        and e.branch_id = auth_user_branch()
++    ))
++  )
++)
++with check (
++  organization_id = auth_user_org()
++  and employee_id is distinct from auth_user_employee_id()
++);
++
++create or replace function trg_leave_request_validate()
++returns trigger
++language plpgsql
++security definer
++set search_path = public
++as $$
++begin
++  if new.end_date < new.start_date then
++    raise exception 'End date must be on or after the start date';
++  end if;
++
++  -- server-side day count (inclusive); never trust the client value
++  new.days := (new.end_date - new.start_date) + 1;
++
++  if exists (
++    select 1 from leave_requests lr
++    where lr.employee_id = new.employee_id
++      and lr.status in ('pending','approved')
++      and lr.id <> new.id
++      and daterange(lr.start_date, lr.end_date, '[]') && daterange(new.start_date, new.end_date, '[]')
++  ) then
++    raise exception 'This leave request overlaps an existing pending/approved request';
++  end if;
++  return new;
++end;
++$$;
++drop trigger if exists trg_leave_validate on leave_requests;
++create trigger trg_leave_validate
++before insert on leave_requests
++for each row execute function trg_leave_request_validate();
++
++create or replace function trg_leave_request_guard_update()
++returns trigger
++language plpgsql
++security definer
++set search_path = public
++as $$
++begin
++  if new.employee_id <> old.employee_id
++     or new.organization_id <> old.organization_id
++     or new.leave_type_id <> old.leave_type_id
++     or new.start_date <> old.start_date
++     or new.end_date <> old.end_date
++     or new.days <> old.days then
++    raise exception 'Leave request details cannot be changed after submission';
++  end if;
++
++  -- reviewer identity/time are set by the server, not the client
++  if new.status is distinct from old.status then
++    new.reviewed_by := coalesce(auth.uid(), new.reviewed_by);
++    new.reviewed_at := now();
++  else
++    new.reviewed_by := old.reviewed_by;
++    new.reviewed_at := old.reviewed_at;
++  end if;
++  new.updated_at := now();
++  return new;
++end;
++$$;
++drop trigger if exists trg_leave_guard_update on leave_requests;
++create trigger trg_leave_guard_update
++before update on leave_requests
++for each row execute function trg_leave_request_guard_update();
++
++-- H4: deduction sync is trigger-only
++revoke execute on function sync_leave_deductions(uuid) from authenticated;
++
++-- ============================================================
++-- H1: calculate_overtime_pay — HR only (it leaks salary-derived rates)
++-- ============================================================
++create or replace function calculate_overtime_pay(
++  p_employee_id uuid,
++  p_hours numeric,
++  p_work_date date default current_date
++)
++returns jsonb
++language plpgsql
++security definer
++set search_path = public
++as $$
++declare
++  v_emp record;
++  v_multiplier numeric(4,2);
++  v_hourly_rate numeric(12,2);
++begin
++  if auth_user_role() not in ('super_admin','hr_admin') then
++    return jsonb_build_object('success', false, 'error', 'Not authorized');
++  end if;
++
++  select e.basic_salary, e.shift_id, s.overtime_eligible
++  into v_emp
++  from employees e
++  left join shifts s on s.id = e.shift_id
++  where e.id = p_employee_id and e.organization_id = auth_user_org();
++
++  if not found then
++    return jsonb_build_object('success', false, 'error', 'Employee not found in your organization');
++  end if;
++  if v_emp.overtime_eligible is not true then
++    return jsonb_build_object('success', false, 'error', 'This employee''s shift is not eligible for overtime pay');
++  end if;
++
++  select (value)::numeric into v_multiplier
++  from system_settings
++  where organization_id = auth_user_org() and key = 'overtime_rate_multiplier'
++  limit 1;
++  v_multiplier := coalesce(v_multiplier, 1.5);
++
++  v_hourly_rate := round((v_emp.basic_salary / 30.0 / 8.0 * v_multiplier)::numeric, 2);
++
++  return jsonb_build_object(
++    'success', true,
++    'hourly_rate', v_hourly_rate,
++    'multiplier', v_multiplier,
++    'amount', round(v_hourly_rate * p_hours, 2)
++  );
++end;
++$$;
++revoke execute on function calculate_overtime_pay(uuid, numeric, date) from public, anon;
++grant execute on function calculate_overtime_pay(uuid, numeric, date) to authenticated;
++
++-- ============================================================
++-- H3: AUDIT LOGS — append-only + DB-level employee/salary auditing
++-- ============================================================
++create or replace function audit_logs_append_only()
++returns trigger
++language plpgsql
++as $$
++begin
++  -- allow the FK action "on delete set null" for user_id, nothing else
++  if tg_op = 'UPDATE'
++     and new.user_id is null and old.user_id is not null
++     and (to_jsonb(new) - 'user_id') = (to_jsonb(old) - 'user_id') then
++    return new;
++  end if;
++  raise exception 'audit_logs is append-only';
++end;
++$$;
++drop trigger if exists trg_audit_logs_append_only on audit_logs;
++create trigger trg_audit_logs_append_only
++before update or delete on audit_logs
++for each row execute function audit_logs_append_only();
++
++create or replace function audit_employee_changes()
++returns trigger
++language plpgsql
++security definer
++set search_path = public
++as $$
++declare
++  v_new jsonb;
++  v_prev jsonb;
++begin
++  if tg_op = 'INSERT' then
++    insert into audit_logs (organization_id, user_id, action, record_type, record_id, new_values)
++    values (new.organization_id, auth.uid(), 'employee_created', 'employee', new.id,
++            jsonb_build_object('employee_code', new.employee_code, 'full_name', new.full_name,
++                               'basic_salary', new.basic_salary));
++    return new;
++  end if;
++
++  -- log only the changed columns (keeps NIC/bank data out of the log unless changed)
++  select jsonb_object_agg(n.key, n.value), jsonb_object_agg(n.key, o.value)
++    into v_new, v_prev
++  from jsonb_each(to_jsonb(new)) n
++  join jsonb_each(to_jsonb(old)) o using (key)
++  where n.value is distinct from o.value
++    and n.key not in ('updated_at');
++
++  if v_new is not null then
++    insert into audit_logs (organization_id, user_id, action, record_type, record_id, previous_values, new_values)
++    values (new.organization_id, auth.uid(),
++            case when v_new ? 'basic_salary' then 'salary_change' else 'employee_updated' end,
++            'employee', new.id, v_prev, v_new);
++  end if;
++  return new;
++end;
++$$;
++drop trigger if exists trg_audit_employees on employees;
++create trigger trg_audit_employees
++after insert or update on employees
++for each row execute function audit_employee_changes();
++
++-- ============================================================
++-- OPTIONAL (decide deliberately, then uncomment):
++-- The attendance functions use current_date and '::timestamptz' casts, which
++-- follow the DATABASE timezone (UTC on Supabase by default). Sri Lanka is
++-- UTC+05:30, so late/early/overtime/date boundaries are wrong until the
++-- timezone is set (or the functions are rewritten to use AT TIME ZONE).
++-- alter database postgres set timezone to 'Asia/Colombo';
++-- ============================================================
++
++/*
++-- VERIFICATION (run as each role via "set local role authenticated" + JWT claims,
++-- or with the Supabase client logged in as an employee):
++--  1. update profiles set role='super_admin' where id = auth.uid();   -> must fail (permission denied)
++--  2. insert into attendance_records (...) as employee                -> must fail
++--  3. select * from qr_tokens;                                        -> permission denied
++--  4. select generate_qr_token();  as employee                        -> success=false
++--  5. update employee_devices set verification_status='verified'      -> 0 rows / denied
++--  6. insert into leave_requests (..., status='approved')             -> must fail
++--  7. select calculate_overtime_pay(<colleague id>, 1);  as employee  -> success=false
++--  8. update audit_logs set action='x';                               -> exception: append-only
++*/
+diff -ruN a/supabase/migrations/20261204030000_010_attendance_engine_fixes.sql b/supabase/migrations/20261204030000_010_attendance_engine_fixes.sql
+--- a/supabase/migrations/20261204030000_010_attendance_engine_fixes.sql	1970-01-01 00:00:00.000000000 +0000
++++ b/supabase/migrations/20261204030000_010_attendance_engine_fixes.sql	2026-12-04 09:23:36.166243182 +0000
+@@ -0,0 +1,803 @@
++/*
++# 010 — Attendance engine fixes (Step 1 of the completion plan)
++
++NOTE: written from static review; NOT executed against a live Postgres. Apply on
++a staging/branch DB first and run the verification checklist at the bottom.
++Requires migration 009 to be applied first.
++
++## What this fixes (see AUDIT_REPORT.md §3)
++ 1. Timezone  — all shift/late/early/overtime/date maths now use the
++                ORGANIZATION timezone (organizations.timezone, default
++                Asia/Colombo) instead of the database timezone (UTC).
++ 2. Night shifts — check-out finds the employee's OPEN record (today or
++                yesterday) instead of starting a new check-in; after-midnight
++                arrivals on a night shift belong to the previous shift date.
++ 3. Duplicates — explicit check_in / check_out can no longer overwrite times;
++                locked records are respected; unique-race safe.
++ 4. GPS accuracy — accuracy is now REQUIRED and validated against setting
++                `max_gps_accuracy_meters` (default 100 m). Implausibly perfect
++                accuracy (< 1 m) is FLAGGED for review (not proof of spoofing).
++ 5. Device policy — new setting `device_policy` = off | warn | enforce
++                (default warn). Optional p_device_id parameter.
++ 6. QR model  — a token is no longer burned by the first employee. Each
++                employee can use a given token ONCE; tokens still expire
++                (default 60 s) and only one token is live at a time.
++                Failed attempts are audit-logged. Token is not consumed when the
++                check-in itself fails.
++ 7. Absent detection — respects holidays, weekly off, approved leave,
++                joining date; marks stale open check-ins 'incomplete'.
++ 8. manual_attendance_entry — timezone-correct.
++ 9. Bugs: employee-id overwrite and device-update precedence bug removed.
++
++## Design decisions (confirmed)
++ * Working hours = full span between check-in and check-out. The scheduled
++   break is NOT deducted (confirmed by the owner); break_duration_minutes stays 0.
++ * If an employee is both late and leaves early the status stays 'late'
++   (both minute counters are stored). Previously 'early_departure' replaced it.
++ * Weekly-off days come from setting `weekly_off_days` (JSON array of ISO
++   weekdays, 1=Mon … 7=Sun). Default [7] (Sunday).
++*/
++
++-- ============================================================
++-- SCHEMA ADDITIONS
++-- ============================================================
++alter table attendance_records
++  add column if not exists review_flags text[] not null default '{}';
++
++create table if not exists holidays (
++  id uuid primary key default gen_random_uuid(),
++  organization_id uuid not null references organizations(id) on delete cascade,
++  holiday_date date not null,
++  name text not null,
++  is_paid boolean not null default true,
++  created_at timestamptz not null default now(),
++  unique (organization_id, holiday_date)
++);
++alter table holidays enable row level security;
++grant select, insert, update, delete on holidays to authenticated;
++grant select, insert, update, delete on holidays to service_role;
++drop policy if exists "holiday_select" on holidays;
++create policy "holiday_select" on holidays for select to authenticated
++using (organization_id = auth_user_org());
++drop policy if exists "holiday_insert" on holidays;
++create policy "holiday_insert" on holidays for insert to authenticated
++with check (organization_id = auth_user_org() and auth_user_role() in ('super_admin','hr_admin'));
++drop policy if exists "holiday_update" on holidays;
++create policy "holiday_update" on holidays for update to authenticated
++using (organization_id = auth_user_org() and auth_user_role() in ('super_admin','hr_admin'))
++with check (organization_id = auth_user_org() and auth_user_role() in ('super_admin','hr_admin'));
++drop policy if exists "holiday_delete" on holidays;
++create policy "holiday_delete" on holidays for delete to authenticated
++using (organization_id = auth_user_org() and auth_user_role() in ('super_admin','hr_admin'));
++
++create table if not exists qr_token_uses (
++  id uuid primary key default gen_random_uuid(),
++  organization_id uuid not null references organizations(id) on delete cascade,
++  token_id uuid not null references qr_tokens(id) on delete cascade,
++  employee_id uuid not null references employees(id) on delete cascade,
++  action text,
++  used_at timestamptz not null default now(),
++  unique (token_id, employee_id)
++);
++alter table qr_token_uses enable row level security;      -- no policies: clients have no access
++revoke all on qr_token_uses from authenticated, anon;
++grant select, insert, update, delete on qr_token_uses to service_role;
++create index if not exists idx_qr_uses_org on qr_token_uses(organization_id, used_at desc);
++
++-- default settings for every existing organization
++insert into system_settings (organization_id, key, value, description)
++select id, 'max_gps_accuracy_meters', '100'::jsonb, 'Reject GPS fixes less accurate than this (meters)' from organizations
++on conflict (organization_id, key) do nothing;
++insert into system_settings (organization_id, key, value, description)
++select id, 'device_policy', to_jsonb('warn'::text), 'Registered-device policy: off | warn | enforce' from organizations
++on conflict (organization_id, key) do nothing;
++insert into system_settings (organization_id, key, value, description)
++select id, 'weekly_off_days', '[7]'::jsonb, 'Weekly off days as ISO weekdays (1=Mon … 7=Sun)' from organizations
++on conflict (organization_id, key) do nothing;
++
++-- ============================================================
++-- INTERNAL HELPERS (not callable by clients)
++-- ============================================================
++create or replace function _org_timezone(p_org uuid)
++returns text
++language sql stable security definer set search_path = public
++as $$ select coalesce((select timezone from organizations where id = p_org), 'Asia/Colombo') $$;
++revoke execute on function _org_timezone(uuid) from public, anon, authenticated;
++
++create or replace function _attendance_device_check(p_employee uuid, p_org uuid, p_device uuid)
++returns jsonb
++language plpgsql security definer set search_path = public
++as $$
++declare
++  v_policy text;
++  v_ok boolean := false;
++begin
++  select coalesce((select value #>> '{}' from system_settings
++                   where organization_id = p_org and key = 'device_policy'), 'warn')
++    into v_policy;
++
++  if v_policy = 'off' then
++    return '{}'::jsonb;
++  end if;
++
++  if p_device is not null then
++    select exists (
++      select 1 from employee_devices
++      where id = p_device and employee_id = p_employee and organization_id = p_org
++        and verification_status = 'verified' and revoked_at is null
++    ) into v_ok;
++  end if;
++
++  if v_ok then
++    update employee_devices set last_used_at = now() where id = p_device;
++    return '{}'::jsonb;
++  end if;
++
++  if v_policy = 'enforce' then
++    return jsonb_build_object('block', true,
++      'message', 'This device is not registered and verified for your account. Ask HR to approve your device.');
++  end if;
++  return jsonb_build_object('flag', 'unverified_device');
++end;
++$$;
++revoke execute on function _attendance_device_check(uuid, uuid, uuid) from public, anon, authenticated;
++
++-- Shared check-in / check-out engine used by GPS and QR.
++-- p_employee_id is ALWAYS derived server-side by the caller, never from user input.
++create or replace function _record_attendance(
++  p_employee_id uuid,
++  p_method text,
++  p_action text,
++  p_lat double precision default null,
++  p_lon double precision default null,
++  p_distance double precision default null,
++  p_flags text[] default '{}'
++)
++returns jsonb
++language plpgsql security definer set search_path = public
++as $$
++declare
++  v_emp record;
++  v_shift record;
++  v_has_shift boolean := false;
++  v_tz text;
++  v_now timestamptz := now();
++  v_local_date date;
++  v_date date;
++  v_action text := p_action;
++  v_open attendance_records%rowtype;
++  v_has_open boolean := false;
++  v_today attendance_records%rowtype;
++  v_has_today boolean := false;
++  v_start timestamptz;
++  v_grace_end timestamptz;
++  v_end timestamptz;
++  v_status text;
++  v_late int := 0;
++  v_early int := 0;
++  v_ot numeric(5,2) := 0;
++  v_hours numeric(5,2) := 0;
++  v_break int := 0;
++  v_span_min numeric;
++  v_rec_id uuid;
++  v_flags text[];
++begin
++  select e.id, e.organization_id, e.branch_id, e.shift_id, e.employment_status
++    into v_emp
++  from employees e where e.id = p_employee_id;
++  if not found then
++    return jsonb_build_object('success', false, 'error', 'Employee record not found');
++  end if;
++  if v_emp.employment_status <> 'active' then
++    return jsonb_build_object('success', false, 'error', 'Your employee record is not active');
++  end if;
++
++  v_tz := _org_timezone(v_emp.organization_id);
++  v_local_date := (v_now at time zone v_tz)::date;
++
++  select s.start_time, s.end_time, s.break_start, s.break_end, s.grace_period_minutes, s.overtime_eligible
++    into v_shift
++  from shifts s where s.id = v_emp.shift_id and s.is_active;
++  v_has_shift := found;
++
++  -- Which shift date does a check-in right now belong to?
++  v_date := v_local_date;
++  if v_has_shift and v_shift.end_time < v_shift.start_time
++     and (v_now at time zone v_tz)::time < v_shift.end_time then
++    v_date := v_local_date - 1;           -- night shift, after midnight
++  end if;
++
++  -- Open (checked-in, not checked-out) record from today or yesterday
++  select * into v_open
++  from attendance_records
++  where employee_id = p_employee_id
++    and check_in_at is not null and check_out_at is null
++    and attendance_date between v_local_date - 1 and v_local_date
++    and check_in_at > v_now - interval '20 hours'
++  order by attendance_date desc
++  limit 1;
++  v_has_open := found;
++
++  if v_action = 'auto' then
++    if v_has_open then
++      v_action := 'check_out';
++    else
++      perform 1 from attendance_records
++      where employee_id = p_employee_id and attendance_date = v_date
++        and check_in_at is not null and check_out_at is not null;
++      if found then
++        return jsonb_build_object('success', false, 'error', 'You have already checked in and out for this shift');
++      end if;
++      v_action := 'check_in';
++    end if;
++  end if;
++
++  -- ---------------------------------------------------------- CHECK-IN
++  if v_action = 'check_in' then
++    if v_has_open then
++      return jsonb_build_object('success', false, 'error', 'You are already checked in');
++    end if;
++
++    select * into v_today
++    from attendance_records
++    where employee_id = p_employee_id and attendance_date = v_date
++    limit 1;
++    v_has_today := found;
++
++    if v_has_today then
++      if v_today.is_locked then
++        return jsonb_build_object('success', false, 'error', 'This attendance record is locked');
++      end if;
++      if v_today.check_in_at is not null then
++        return jsonb_build_object('success', false, 'error', 'You have already checked in and out for this shift');
++      end if;
++    end if;
++
++    v_status := 'present';
++    if v_has_shift then
++      v_start := ((v_date + v_shift.start_time) at time zone v_tz);
++      v_grace_end := v_start + make_interval(mins => coalesce(v_shift.grace_period_minutes, 0));
++      if v_now > v_grace_end then
++        v_status := 'late';
++        v_late := greatest(0, floor(extract(epoch from (v_now - v_start)) / 60))::int;
++      end if;
++    end if;
++
++    if v_has_today then
++      update attendance_records set
++        check_in_at = v_now, method = p_method,
++        check_in_latitude = p_lat, check_in_longitude = p_lon,
++        check_in_distance_meters = round(p_distance),
++        status = v_status, late_minutes = v_late,
++        review_flags = p_flags, updated_at = now()
++      where id = v_today.id;
++      v_rec_id := v_today.id;
++    else
++      insert into attendance_records (
++        organization_id, branch_id, employee_id, attendance_date,
++        check_in_at, method, check_in_latitude, check_in_longitude,
++        check_in_distance_meters, status, late_minutes, review_flags
++      ) values (
++        v_emp.organization_id, v_emp.branch_id, p_employee_id, v_date,
++        v_now, p_method, p_lat, p_lon,
++        round(p_distance), v_status, v_late, p_flags
++      )
++      on conflict (organization_id, employee_id, attendance_date) do nothing
++      returning id into v_rec_id;
++      if v_rec_id is null then
++        return jsonb_build_object('success', false, 'error', 'Duplicate attendance detected, please refresh');
++      end if;
++    end if;
++
++    insert into audit_logs (organization_id, user_id, action, record_type, record_id, new_values)
++    values (v_emp.organization_id, auth.uid(), 'attendance_check_in', 'attendance', v_rec_id,
++            jsonb_build_object('method', p_method, 'status', v_status, 'late_minutes', v_late,
++                               'distance_m', round(p_distance), 'flags', p_flags));
++
++    return jsonb_build_object(
++      'success', true, 'action', 'check_in', 'status', v_status,
++      'late_minutes', v_late, 'check_in_at', v_now, 'flags', to_jsonb(p_flags));
++
++  -- --------------------------------------------------------- CHECK-OUT
++  elsif v_action = 'check_out' then
++    if not v_has_open then
++      return jsonb_build_object('success', false, 'error', 'No open check-in found. Please check in first');
++    end if;
++    if v_open.is_locked then
++      return jsonb_build_object('success', false, 'error', 'This attendance record is locked');
++    end if;
++
++    v_span_min := extract(epoch from (v_now - v_open.check_in_at)) / 60.0;
++
++    if v_has_shift then
++      if v_shift.end_time < v_shift.start_time then
++        v_end := (((v_open.attendance_date + 1) + v_shift.end_time) at time zone v_tz);
++      else
++        v_end := ((v_open.attendance_date + v_shift.end_time) at time zone v_tz);
++      end if;
++
++      if v_now < v_end then
++        v_early := ceil(extract(epoch from (v_end - v_now)) / 60)::int;
++      elsif v_shift.overtime_eligible then
++        v_ot := round((extract(epoch from (v_now - v_end)) / 3600.0)::numeric, 2);
++      end if;
++    end if;
++
++    -- working hours = full span between check-in and check-out (scheduled break is NOT deducted)
++    v_hours := greatest(0, round((v_span_min / 60.0)::numeric, 2));
++
++    v_status := v_open.status;
++    if v_early > 0 and v_status = 'present' then
++      v_status := 'early_departure';
++    end if;
++
++    select coalesce(array_agg(distinct f), '{}') into v_flags
++    from unnest(coalesce(v_open.review_flags, '{}') || p_flags) as f;
++
++    update attendance_records set
++      check_out_at = v_now,
++      check_out_latitude = p_lat, check_out_longitude = p_lon,
++      check_out_distance_meters = round(p_distance),
++      working_hours = v_hours, overtime_hours = v_ot,
++      early_departure_minutes = v_early, break_duration_minutes = v_break,
++      status = v_status, review_flags = v_flags, updated_at = now()
++    where id = v_open.id;
++
++    insert into audit_logs (organization_id, user_id, action, record_type, record_id, new_values)
++    values (v_emp.organization_id, auth.uid(), 'attendance_check_out', 'attendance', v_open.id,
++            jsonb_build_object('method', p_method, 'status', v_status, 'working_hours', v_hours,
++                               'overtime_hours', v_ot, 'early_minutes', v_early,
++                               'distance_m', round(p_distance), 'flags', p_flags));
++
++    return jsonb_build_object(
++      'success', true, 'action', 'check_out', 'status', v_status,
++      'working_hours', v_hours, 'overtime_hours', v_ot,
++      'early_departure_minutes', v_early, 'check_out_at', v_now, 'flags', to_jsonb(p_flags));
++  end if;
++
++  return jsonb_build_object('success', false, 'error', 'Invalid action');
++end;
++$$;
++revoke execute on function _record_attendance(uuid, text, text, double precision, double precision, double precision, text[])
++  from public, anon, authenticated;
++
++-- ============================================================
++-- GPS ENTRY POINT
++-- ============================================================
++drop function if exists verify_attendance_gps(double precision, double precision, double precision, text);
++
++create or replace function verify_attendance_gps(
++  p_latitude double precision,
++  p_longitude double precision,
++  p_accuracy double precision default null,
++  p_action text default 'auto',
++  p_device_id uuid default null
++)
++returns jsonb
++language plpgsql security definer set search_path = public
++as $$
++declare
++  v_emp_id uuid;
++  v_org uuid;
++  v_branch uuid;
++  v_factory record;
++  v_distance double precision;
++  v_radius int;
++  v_max_acc numeric;
++  v_flags text[] := '{}';
++  v_dev jsonb;
++  v_res jsonb;
++begin
++  if auth.uid() is null then
++    return jsonb_build_object('success', false, 'error', 'Not authenticated');
++  end if;
++  if p_action not in ('auto','check_in','check_out') then
++    return jsonb_build_object('success', false, 'error', 'Invalid action');
++  end if;
++
++  select e.id, e.organization_id, e.branch_id into v_emp_id, v_org, v_branch
++  from employees e join profiles p on p.employee_id = e.id
++  where p.id = auth.uid() and p.is_active
++  limit 1;
++  if v_emp_id is null then
++    return jsonb_build_object('success', false, 'error', 'No employee profile linked to your account');
++  end if;
++
++  if p_latitude is null or p_longitude is null
++     or p_latitude not between -90 and 90 or p_longitude not between -180 and 180
++     or (p_latitude = 0 and p_longitude = 0) then
++    return jsonb_build_object('success', false, 'error', 'Invalid location data received');
++  end if;
++
++  -- accuracy is mandatory and bounded
++  select coalesce((select (value #>> '{}')::numeric from system_settings
++                   where organization_id = v_org and key = 'max_gps_accuracy_meters'), 100)
++    into v_max_acc;
++  if p_accuracy is null or p_accuracy < 0 then
++    return jsonb_build_object('success', false, 'error', 'Location accuracy was not provided. Please retry.');
++  end if;
++  if p_accuracy > v_max_acc then
++    return jsonb_build_object('success', false,
++      'error', 'Your GPS signal is too weak (accuracy ±' || round(p_accuracy) || ' m). Move outdoors and retry, or use QR attendance.',
++      'accuracy_meters', round(p_accuracy), 'max_accuracy_meters', v_max_acc);
++  end if;
++  if p_accuracy < 1 then
++    v_flags := v_flags || 'suspicious_accuracy';   -- review flag only; GPS spoofing cannot be reliably detected
++  end if;
++
++  select * into v_factory
++  from factory_locations
++  where organization_id = v_org and is_active
++    and (branch_id is null or branch_id = v_branch)
++  order by created_at desc limit 1;
++  if not found then
++    return jsonb_build_object('success', false, 'error', 'No factory geofence configured for your organization');
++  end if;
++
++  v_distance := haversine_meters(p_latitude, p_longitude, v_factory.latitude, v_factory.longitude);
++
++  select coalesce((select (value #>> '{}')::numeric::int from system_settings
++                   where organization_id = v_org and key = 'attendance_radius_meters'),
++                  v_factory.allowed_radius_meters)
++    into v_radius;
++
++  if v_distance > v_radius then
++    return jsonb_build_object('success', false,
++      'error', 'You are outside the allowed attendance area',
++      'distance_meters', round(v_distance), 'allowed_radius', v_radius);
++  end if;
++
++  v_dev := _attendance_device_check(v_emp_id, v_org, p_device_id);
++  if coalesce((v_dev->>'block')::boolean, false) then
++    return jsonb_build_object('success', false, 'error', v_dev->>'message');
++  end if;
++  if v_dev ? 'flag' then
++    v_flags := v_flags || (v_dev->>'flag');
++  end if;
++
++  v_res := _record_attendance(v_emp_id, 'gps', p_action, p_latitude, p_longitude, v_distance, v_flags);
++  if (v_res->>'success')::boolean then
++    v_res := v_res || jsonb_build_object('distance_meters', round(v_distance), 'allowed_radius', v_radius);
++  end if;
++  return v_res;
++end;
++$$;
++revoke execute on function verify_attendance_gps(double precision, double precision, double precision, text, uuid) from public, anon;
++grant execute on function verify_attendance_gps(double precision, double precision, double precision, text, uuid) to authenticated, service_role;
++
++-- ============================================================
++-- QR ENTRY POINT
++-- ============================================================
++drop function if exists verify_attendance_qr(text, text);
++
++create or replace function verify_attendance_qr(
++  p_token text,
++  p_action text default 'auto',
++  p_device_id uuid default null
++)
++returns jsonb
++language plpgsql security definer set search_path = public
++as $$
++declare
++  v_emp_id uuid;
++  v_org uuid;
++  v_qr record;
++  v_flags text[] := '{}';
++  v_dev jsonb;
++  v_res jsonb;
++  v_reason text;
++begin
++  if auth.uid() is null then
++    return jsonb_build_object('success', false, 'error', 'Not authenticated');
++  end if;
++  if p_action not in ('auto','check_in','check_out') then
++    return jsonb_build_object('success', false, 'error', 'Invalid action');
++  end if;
++
++  select e.id, e.organization_id into v_emp_id, v_org
++  from employees e join profiles p on p.employee_id = e.id
++  where p.id = auth.uid() and p.is_active
++  limit 1;
++  if v_emp_id is null then
++    return jsonb_build_object('success', false, 'error', 'No employee profile linked to your account');
++  end if;
++
++  select * into v_qr from qr_tokens
++  where token = trim(coalesce(p_token, '')) and organization_id = v_org
++  limit 1;
++
++  if not found then
++    v_reason := 'Invalid QR code';
++  elsif not v_qr.is_active then
++    v_reason := 'This QR code is no longer active';
++  elsif v_qr.expires_at <= now() then
++    v_reason := 'This QR code has expired';
++  elsif exists (select 1 from qr_token_uses where token_id = v_qr.id and employee_id = v_emp_id) then
++    v_reason := 'You have already used this QR code';
++  end if;
++
++  if v_reason is not null then
++    insert into audit_logs (organization_id, user_id, action, record_type, record_id, new_values)
++    values (v_org, auth.uid(), 'qr_attempt_failed', 'qr_token', v_qr.id,
++            jsonb_build_object('reason', v_reason, 'employee_id', v_emp_id));
++    return jsonb_build_object('success', false, 'error', v_reason);
++  end if;
++
++  v_dev := _attendance_device_check(v_emp_id, v_org, p_device_id);
++  if coalesce((v_dev->>'block')::boolean, false) then
++    return jsonb_build_object('success', false, 'error', v_dev->>'message');
++  end if;
++  if v_dev ? 'flag' then
++    v_flags := v_flags || (v_dev->>'flag');
++  end if;
++
++  -- reserve the one-use-per-employee slot first (race-safe), release on failure
++  begin
++    insert into qr_token_uses (organization_id, token_id, employee_id)
++    values (v_org, v_qr.id, v_emp_id);
++  exception when unique_violation then
++    return jsonb_build_object('success', false, 'error', 'You have already used this QR code');
++  end;
++
++  v_res := _record_attendance(v_emp_id, 'qr', p_action, null, null, null, v_flags);
++
++  if (v_res->>'success')::boolean then
++    update qr_token_uses set action = v_res->>'action', used_at = now()
++    where token_id = v_qr.id and employee_id = v_emp_id;
++  else
++    delete from qr_token_uses where token_id = v_qr.id and employee_id = v_emp_id;
++  end if;
++  return v_res;
++end;
++$$;
++revoke execute on function verify_attendance_qr(text, text, uuid) from public, anon;
++grant execute on function verify_attendance_qr(text, text, uuid) to authenticated, service_role;
++
++-- ============================================================
++-- ABSENT DETECTION (holiday / weekly off / leave aware)
++-- ============================================================
++create or replace function run_absent_detection(p_date date)
++returns jsonb
++language plpgsql security definer set search_path = public
++as $$
++declare
++  v_org uuid;
++  v_tz text;
++  v_local_date date;
++  v_holiday boolean;
++  v_weekly_off boolean;
++  v_emp record;
++  v_status text;
++  v_absent int := 0;
++  v_on_leave int := 0;
++  v_other int := 0;
++  v_incomplete int := 0;
++begin
++  if auth_user_role() not in ('super_admin','hr_admin') then
++    return jsonb_build_object('success', false, 'error', 'Only HR administrators can run attendance processing');
++  end if;
++  v_org := auth_user_org();
++  if v_org is null then
++    return jsonb_build_object('success', false, 'error', 'No organization linked to your account');
++  end if;
++
++  v_tz := _org_timezone(v_org);
++  v_local_date := (now() at time zone v_tz)::date;
++  if p_date >= v_local_date then
++    return jsonb_build_object('success', false, 'error', 'Attendance can only be processed for past dates');
++  end if;
++
++  v_holiday := exists (select 1 from holidays where organization_id = v_org and holiday_date = p_date);
++  v_weekly_off := extract(isodow from p_date)::int in (
++    select t.v::int from jsonb_array_elements_text(
++      coalesce((select s.value from system_settings s where s.organization_id = v_org and s.key = 'weekly_off_days'),
++               '[7]'::jsonb)) as t(v)
++  );
++
++  for v_emp in
++    select e.id, e.branch_id
++    from employees e
++    where e.organization_id = v_org
++      and e.employment_status = 'active'
++      and e.date_of_joining <= p_date
++      and not exists (
++        select 1 from attendance_records a
++        where a.employee_id = e.id and a.attendance_date = p_date)
++  loop
++    if v_holiday then
++      v_status := 'holiday';
++    elsif v_weekly_off then
++      v_status := 'weekly_off';
++    elsif exists (
++      select 1 from leave_requests lr
++      where lr.employee_id = v_emp.id and lr.status = 'approved'
++        and p_date between lr.start_date and lr.end_date) then
++      v_status := 'on_leave';
++    else
++      v_status := 'absent';
++    end if;
++
++    insert into attendance_records (
++      organization_id, branch_id, employee_id, attendance_date, method, status, notes
++    ) values (
++      v_org, v_emp.branch_id, v_emp.id, p_date, 'manual', v_status,
++      'Set by daily attendance processing: ' || v_status
++    )
++    on conflict (organization_id, employee_id, attendance_date) do nothing;
++
++    if v_status = 'absent' then v_absent := v_absent + 1;
++    elsif v_status = 'on_leave' then v_on_leave := v_on_leave + 1;
++    else v_other := v_other + 1; end if;
++  end loop;
++
++  -- open check-ins that can no longer be completed (older than yesterday)
++  update attendance_records
++     set status = 'incomplete', updated_at = now(),
++         review_flags = (select coalesce(array_agg(distinct f), '{}') from unnest(review_flags || 'missing_check_out') as f)
++   where organization_id = v_org and attendance_date = p_date
++     and check_in_at is not null and check_out_at is null
++     and not is_locked and p_date < v_local_date - 1
++     and status <> 'incomplete';
++  get diagnostics v_incomplete = row_count;
++
++  perform write_audit_log(
++    'absent_detection', 'attendance', null, null,
++    jsonb_build_object('date', p_date, 'absent', v_absent, 'on_leave', v_on_leave,
++                       'holiday_or_off', v_other, 'incomplete', v_incomplete));
++
++  return jsonb_build_object('success', true, 'date', p_date,
++    'absent_marked', v_absent, 'on_leave_marked', v_on_leave,
++    'holiday_or_off_marked', v_other, 'incomplete_marked', v_incomplete);
++end;
++$$;
++revoke execute on function run_absent_detection(date) from public, anon;
++grant execute on function run_absent_detection(date) to authenticated;
++
++-- ============================================================
++-- MANUAL ENTRY (timezone-correct; same signature, same rules)
++-- ============================================================
++create or replace function manual_attendance_entry(
++  p_employee_id uuid,
++  p_attendance_date date,
++  p_check_in text default null,
++  p_check_out text default null,
++  p_status text default 'present',
++  p_reason text default null
++)
++returns jsonb
++language plpgsql security definer set search_path = public
++as $$
++declare
++  v_org uuid;
++  v_tz text;
++  v_branch uuid;
++  v_shift_id uuid;
++  v_start time;
++  v_end_t time;
++  v_grace int;
++  v_ot_eligible boolean;
++  v_in timestamptz;
++  v_out timestamptz;
++  v_late int := 0;
++  v_early int := 0;
++  v_hours numeric(5,2) := 0;
++  v_ot numeric(5,2) := 0;
++  v_status text;
++  v_prev jsonb;
++  v_id uuid;
++  v_shift_start timestamptz;
++  v_shift_end timestamptz;
++begin
++  if auth_user_role() not in ('super_admin','hr_admin') then
++    return jsonb_build_object('success', false, 'error', 'Only HR administrators can make manual attendance changes');
++  end if;
++  v_org := auth_user_org();
++  v_tz := _org_timezone(v_org);
++
++  if p_reason is null or length(trim(p_reason)) < 5 then
++    return jsonb_build_object('success', false, 'error', 'A reason (at least 5 characters) is required for manual attendance changes');
++  end if;
++  if p_status not in ('present','late','absent','half_day','on_leave','early_departure','incomplete') then
++    return jsonb_build_object('success', false, 'error', 'Invalid attendance status');
++  end if;
++  if p_attendance_date > (now() at time zone v_tz)::date then
++    return jsonb_build_object('success', false, 'error', 'Cannot enter attendance for a future date');
++  end if;
++
++  select e.branch_id, e.shift_id, s.start_time, s.end_time, s.grace_period_minutes, s.overtime_eligible
++    into v_branch, v_shift_id, v_start, v_end_t, v_grace, v_ot_eligible
++  from employees e left join shifts s on s.id = e.shift_id
++  where e.id = p_employee_id and e.organization_id = v_org
++  limit 1;
++  if not found then
++    return jsonb_build_object('success', false, 'error', 'Employee not found in your organization');
++  end if;
++
++  if p_check_in is not null and length(trim(p_check_in)) > 0 then
++    v_in := ((p_attendance_date + trim(p_check_in)::time) at time zone v_tz);
++  end if;
++  if p_check_out is not null and length(trim(p_check_out)) > 0 then
++    v_out := ((p_attendance_date + trim(p_check_out)::time) at time zone v_tz);
++    if v_in is not null and v_out < v_in then
++      v_out := v_out + interval '1 day';
++    end if;
++  end if;
++
++  if v_in is not null and v_out is not null then
++    v_hours := round((extract(epoch from (v_out - v_in)) / 3600.0)::numeric, 2);
++  end if;
++
++  if v_shift_id is not null and v_in is not null then
++    v_shift_start := ((p_attendance_date + v_start) at time zone v_tz);
++    if v_end_t < v_start then
++      v_shift_end := (((p_attendance_date + 1) + v_end_t) at time zone v_tz);
++    else
++      v_shift_end := ((p_attendance_date + v_end_t) at time zone v_tz);
++    end if;
++
++    if v_in > v_shift_start + make_interval(mins => coalesce(v_grace, 0)) then
++      v_late := greatest(0, floor(extract(epoch from (v_in - v_shift_start)) / 60))::int;
++    end if;
++    if v_out is not null and v_out < v_shift_end then
++      v_early := greatest(0, ceil(extract(epoch from (v_shift_end - v_out)) / 60))::int;
++    end if;
++    if v_ot_eligible and v_out is not null and v_out > v_shift_end then
++      v_ot := round((extract(epoch from (v_out - v_shift_end)) / 3600.0)::numeric, 2);
++    end if;
++  end if;
++
++  v_status := p_status;
++  if v_status = 'present' and v_late > 0 then v_status := 'late'; end if;
++
++  select to_jsonb(a) into v_prev from attendance_records a
++  where a.employee_id = p_employee_id and a.attendance_date = p_attendance_date limit 1;
++
++  if v_prev is not null then
++    if (v_prev->>'is_locked')::boolean then
++      return jsonb_build_object('success', false, 'error', 'This attendance record is locked and cannot be changed');
++    end if;
++    update attendance_records set
++      check_in_at = v_in, check_out_at = v_out, method = 'manual', status = v_status,
++      late_minutes = v_late, early_departure_minutes = v_early,
++      working_hours = v_hours, overtime_hours = v_ot, notes = p_reason, updated_at = now()
++    where employee_id = p_employee_id and attendance_date = p_attendance_date and organization_id = v_org
++    returning id into v_id;
++  else
++    insert into attendance_records (
++      organization_id, branch_id, employee_id, attendance_date, check_in_at, check_out_at,
++      method, status, late_minutes, early_departure_minutes, working_hours, overtime_hours, notes
++    ) values (
++      v_org, v_branch, p_employee_id, p_attendance_date, v_in, v_out,
++      'manual', v_status, v_late, v_early, v_hours, v_ot, p_reason
++    ) returning id into v_id;
++  end if;
++
++  perform write_audit_log('manual_entry', 'attendance', v_id, v_prev,
++    jsonb_build_object('employee_id', p_employee_id, 'attendance_date', p_attendance_date,
++      'check_in', p_check_in, 'check_out', p_check_out, 'status', v_status,
++      'late_minutes', v_late, 'working_hours', v_hours, 'overtime_hours', v_ot, 'reason', p_reason));
++
++  return jsonb_build_object('success', true, 'record_id', v_id, 'status', v_status,
++    'late_minutes', v_late, 'working_hours', v_hours, 'overtime_hours', v_ot);
++end;
++$$;
++revoke execute on function manual_attendance_entry(uuid, date, text, text, text, text) from public, anon;
++grant execute on function manual_attendance_entry(uuid, date, text, text, text, text) to authenticated;
++
++/*
++-- VERIFICATION CHECKLIST (staging; use seeded employees, set organizations.timezone = 'Asia/Colombo')
++--  G1  GPS inside radius, accuracy 20       -> success, status present/late relative to LOCAL 08:00
++--  G2  GPS outside radius                   -> "outside the allowed attendance area"
++--  G3  accuracy 500 / null                  -> rejected; accuracy 0.5 -> success + flag suspicious_accuracy
++--  G4  check_in twice (explicit action)     -> second returns "already checked in"; times unchanged
++--  G5  night shift: in 20:00, out 05:00     -> ONE record dated the in-day, check_out set, no new check-in
++--  G6  night shift arrival 00:30            -> record dated previous day, late ~270 min
++--  Q1  employee A uses token                -> ok; employee B same token within 60 s -> ok;
++--      employee A again with same token     -> "already used"
++--  Q2  expired token / random token         -> rejected + audit row qr_attempt_failed
++--  Q3  token used while already checked in & out -> failure AND token slot released
++--  D1  device_policy = enforce, no device   -> blocked; warn -> success + flag unverified_device
++--  A1  absent detection on Sunday           -> weekly_off, not absent; approved-leave employee -> on_leave
++--  A2  absent detection for today/future    -> rejected
++--  M1  manual entry 08:20-17:00             -> late_minutes 20 with grace 15
++*/
