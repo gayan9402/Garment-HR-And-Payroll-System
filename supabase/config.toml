@@ -1,0 +1,10 @@
+project_id = "stitchline-hrms"
+
+[functions.seed-demo-accounts]
+verify_jwt = false
+
+[functions.attendance-gps]
+verify_jwt = true
+
+[functions.attendance-qr-gen]
+verify_jwt = true

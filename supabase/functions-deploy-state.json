@@ -1,0 +1,17 @@
+{
+  "projectId": "73335523",
+  "functions": {
+    "seed-demo-accounts": {
+      "hasChanged": false,
+      "hash": "192a8cb88558efa0b9cdc535d95a872762c82bacdee5f999468612d5a5179fb9"
+    },
+    "attendance-gps": {
+      "hasChanged": false,
+      "hash": "b6e73ec3a3b5d1b9c6661c4614b422d9cf82bc9f2c5b102c6dd882e0ea146cc0"
+    },
+    "attendance-qr-gen": {
+      "hasChanged": false,
+      "hash": "9b66691d4bedcd41b079821503c78f7c267eb31f491034e30e7cdfeb156faa67"
+    }
+  }
+}
